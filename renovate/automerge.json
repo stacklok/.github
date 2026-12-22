@@ -1,0 +1,37 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Automerge for routine Renovate updates once every check is green. See renovate/README.md in stacklok/.github."
+  ],
+  "minimumReleaseAge": "3 days",
+  "packageRules": [
+    {
+      "description": "The approve action reads the Update column. config:recommended drops it through the merge-confidence badges, so put it back.",
+      "matchPackageNames": ["*"],
+      "prBodyColumns": ["Package", "Type", "Update", "Change", "Age", "Confidence", "Pending"]
+    },
+    {
+      "description": "Routine updates. Keep this list in sync with ALLOWED_UPDATE_TYPES in renovate/approve/approve.py. rebaseWhen is here and not at the top level, where Renovate's own default for pins would win.",
+      "matchUpdateTypes": ["patch", "minor", "digest", "pin", "pinDigest", "lockFileMaintenance"],
+      "automerge": true,
+      "rebaseWhen": "conflicted",
+      "addLabels": ["automerge"]
+    },
+    {
+      "description": "Majors always need a human, even inside a group.",
+      "matchUpdateTypes": ["major"],
+      "automerge": false
+    },
+    {
+      "description": "A digest update of an action means its tag moved to another commit. That is how a hijacked action looks, and minimumReleaseAge does not hold it back, because Renovate uses the date of the original release.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["digest"],
+      "automerge": false
+    },
+    {
+      "description": "These run the approvals, so a human reviews their updates.",
+      "matchPackageNames": ["stacklok/.github", "actions/create-github-app-token"],
+      "automerge": false
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+name: Approve green Renovate PRs
+description: >-
+  Takes the next step for a repo's routine Renovate PRs: approves one green PR,
+  or asks Renovate to rebase the next one. GitHub auto-merge does the merge.
+inputs:
+  token:
+    description: Token of an app other than Renovate, with write access to contents and pull requests. Used only to approve and to tick the rebase checkbox.
+    required: true
+  read-token:
+    description: Token that reads workflow runs, checks, statuses, contents and pull requests.
+    default: ${{ github.token }}
+  required-checks:
+    description: Names of checks that must be there and pass, one per line. A PR where one is missing or skipped is not approved.
+    default: ""
+  dry-run:
+    description: Only log the next step. Set to "false" to approve and rebase.
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - name: Take the next step
+      shell: bash
+      env:
+        READ_TOKEN: ${{ inputs.read-token }}
+        WRITE_TOKEN: ${{ inputs.token }}
+        REQUIRED_CHECKS: ${{ inputs.required-checks }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: python3 -I "${GITHUB_ACTION_PATH}/approve.py"
