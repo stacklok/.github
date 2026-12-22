@@ -1,6 +1,6 @@
 # Automerge for routine Renovate PRs
 
-Merges green patch, minor, digest, pin and lock file PRs with no human action. Majors, red PRs and digest updates of GitHub Actions stay with a human.
+Merges green patch, minor, digest, pin and lock file PRs with no human action. Majors, red PRs and updates of GitHub Actions stay with a human.
 
 - `automerge.json` is a Renovate preset. It turns on automerge for those update types and adds the `automerge` label.
 - `approve/` is an action that gives the review Renovate cannot give itself. GitHub auto-merge then merges the PR.
