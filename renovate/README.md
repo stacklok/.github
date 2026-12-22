@@ -18,9 +18,10 @@ It approves a PR only if Renovate opened it, every commit is Renovate's own sign
 
 The repo needs a required review on the default branch and "Allow auto-merge". The review is what holds a PR back until the action approves it, so never approve a red PR that has the `automerge` label: without required checks it merges at once.
 
-1. Add the workflow below and leave `dry-run` on. Check in the logs that it reads the PRs and their checks.
+1. Add the workflow below.
 2. Add `github>stacklok/.github//renovate/automerge` as the last entry of `extends` in `renovate.json`.
-3. Set `dry-run` to `"false"`.
+
+Each run logs its decision and the reason for every Renovate PR. To only log, set `dry-run` to `"true"`. To stop it, disable the workflow in GitHub.
 
 ```yaml
 name: Renovate automerge
@@ -56,7 +57,7 @@ jobs:
       - uses: stacklok/.github/renovate/approve@<sha>
         with:
           token: ${{ steps.app-token.outputs.token }}
-          dry-run: "true"
+          dry-run: "false"
 ```
 
 To keep a dependency with a human, add a `packageRules` entry with `"automerge": false`. To keep one PR with a human, remove its `automerge` label.
