@@ -27,7 +27,7 @@ def body(name, enabled=True):
 def pull(**overrides):
     return {
         "number": 7, "state": "open", "user": {"login": approve.AUTHOR}, "draft": False, "base": {"ref": "main"},
-        "head": {"sha": "head"}, "labels": [{"name": "automerge"}], "body": body("patch-enabled"),
+        "head": {"sha": "head", "ref": "renovate/x", "repo": {"full_name": "o/r"}}, "labels": [{"name": "automerge"}], "body": body("patch-enabled"),
         "updated_at": "2026-01-02T11:00:00Z", **overrides,
     }
 
@@ -121,39 +121,87 @@ class ForeignCommitTests(unittest.TestCase):
         self.assertIn("not a signed commit", approve.foreign_commit([{**commit(), "committer": None}]))
 
 
+class ForeignPushTests(unittest.TestCase):
+    def check(self, expected, actor=approve.AUTHOR, after="head", **head):
+        pr = pull(head={**pull()["head"], **head})
+        reason = approve.foreign_push(pr, "o/r", [{"after": after, "actor": {"login": actor}}])
+        self.assertIn(expected, reason) if expected else self.assertIsNone(reason)
+
+    def test_accepts_only_a_last_push_by_renovate(self):
+        self.check(None)
+        self.check("last push by someone", actor="someone")
+
+    def test_rejects_an_unknown_last_push_and_forks(self):
+        self.check("not known yet", after="older")
+        self.check("fork", repo={"full_name": "someone/r"})
+        self.check("fork", repo=None)
+        self.assertIn("not known yet", approve.foreign_push(pull(), "o/r", []))
+
+
 def run(name, conclusion, started_at="2026-01-01T10:00:00Z"):
     return {"name": name, "status": "completed" if conclusion else "in_progress", "conclusion": conclusion, "started_at": started_at}
 
 
-def suite(conclusion, slug="github-actions"):
-    return {"app": {"slug": slug}, "status": "completed" if conclusion else "queued", "conclusion": conclusion}
+def workflow(conclusion, number=1, workflow_id=1, event="pull_request"):
+    return {
+        "name": f"workflow {workflow_id}", "workflow_id": workflow_id, "event": event, "run_number": number,
+        "status": "completed" if conclusion else "queued", "conclusion": conclusion,
+    }
+
+
+def status(state, context="ext", creator="someone"):
+    return {"context": context, "state": state, "creator": {"login": creator}}
 
 
 class ChecksStateTests(unittest.TestCase):
-    def check(self, expected, suites=(suite("success"),), runs=(run("test", "success"),), statuses=()):
-        self.assertEqual(approve.checks_state(list(suites), list(runs), list(statuses))[0], expected)
+    def check(self, expected, workflows=(workflow("success"),), runs=(run("test", "success"),), statuses=(), required=()):
+        state = approve.checks_state(list(workflows), list(runs), list(statuses), tuple(required))
+        self.assertEqual(state[0], expected, state[1])
 
     def test_green_when_all_passed_counting_skipped_and_neutral(self):
-        self.check("green", runs=[run("a", "success"), run("b", "skipped"), run("c", "neutral")], statuses=[{"context": "x", "state": "success"}])
+        self.check("green", runs=[run("a", "success"), run("b", "skipped"), run("c", "neutral")], statuses=[status("success")])
 
-    def test_pending_until_something_reports_and_while_anything_runs(self):
-        self.check("pending", runs=[])
+    def test_pending_while_anything_runs(self):
         self.check("pending", runs=[run("a", "success"), run("b", None)])
-        self.check("pending", statuses=[{"context": "renovate/stability-days", "state": "pending"}])
+        self.check("pending", statuses=[status("pending", "renovate/stability-days", approve.AUTHOR)])
 
     def test_pending_while_a_workflow_is_open_even_if_every_job_so_far_passed(self):
-        self.check("pending", suites=[suite("success"), suite(None)])
+        self.check("pending", workflows=[workflow("success"), workflow(None, workflow_id=2)])
 
-    def test_ignores_suites_other_apps_leave_queued(self):
-        self.check("green", suites=[suite("success"), suite(None, "codecov")])
+    def test_not_green_until_a_ci_workflow_has_passed(self):
+        age = status("success", "renovate/stability-days", approve.AUTHOR)
+        self.check("pending", workflows=[], runs=[], statuses=[age])
+        self.check("pending", workflows=[], runs=[run("external", "success")])
+        self.check("pending", workflows=[workflow("skipped")], runs=[run("test", "skipped")])
+        self.check("pending", workflows=[workflow("success", event="dynamic")])
+
+    def test_required_checks_must_be_there_and_pass(self):
+        self.check("green", required=["test"])
+        self.check("pending", required=["test", "e2e"])
+        self.check("pending", runs=[run("test", "success"), run("e2e", "skipped")], required=["e2e"])
 
     def test_failing_when_anything_fails_required_or_not(self):
         self.check("failing", runs=[run("a", "success"), run("optional", "failure")])
         self.check("failing", runs=[run("a", "timed_out")])
-        self.check("failing", statuses=[{"context": "x", "state": "error"}])
-        self.check("failing", suites=[suite("startup_failure")])
+        self.check("failing", statuses=[status("error")])
 
-    def test_forgives_a_cancelled_run_only_when_a_newer_one_passed(self):
+    def test_failing_when_a_workflow_ends_without_check_runs(self):
+        for conclusion in ("cancelled", "startup_failure", "action_required", "failure"):
+            with self.subTest(conclusion):
+                self.check("failing", workflows=[workflow("success"), workflow(conclusion, workflow_id=2)])
+
+    def test_a_newer_run_of_a_workflow_replaces_the_older_one(self):
+        self.check("green", workflows=[workflow("success", number=2), workflow("cancelled", number=1)])
+        self.check("failing", workflows=[workflow("success", number=1), workflow("cancelled", number=2)])
+
+    def test_the_newest_status_of_a_context_counts(self):
+        self.check("green", statuses=[status("success"), status("pending")])
+        self.check("pending", statuses=[status("pending"), status("success")])
+
+    def test_only_renovate_can_say_that_the_release_is_old_enough(self):
+        self.check("failing", statuses=[status("success", "renovate/stability-days", "someone")])
+
+    def test_forgives_a_cancelled_check_only_when_a_newer_one_passed(self):
         cancelled, newer = run("size", "cancelled"), "2026-01-01T10:00:05Z"
         self.check("green", runs=[cancelled, run("size", "success", newer)])
         self.check("failing", runs=[cancelled])
@@ -241,18 +289,23 @@ else:
 
 
 class MainTests(unittest.TestCase):
-    def act(self, missing=(), commits=(commit(),), reread=None, dry_run="false", decision="REVIEW_REQUIRED", reviews=(), runs=None):
+    def act(self, missing=(), commits=(commit(),), reread=None, dry_run="false", decision="REVIEW_REQUIRED", reviews=(), runs=None,
+            pusher=approve.AUTHOR, editor="renovate", threads=(), body_text=None, required=""):
         checks = "repos/o/r/commits/head"
         reads = {
             "repos/o/r": {"default_branch": "main"},
-            "repos/o/r/pulls": [pull(), pull(number=8, user={"login": "someone"})],
+            "repos/o/r/pulls": [pull(**({"body": body_text} if body_text else {})), pull(number=8, user={"login": "someone"})],
             "repos/o/r/pulls/7": pull(**(reread or {})),
             "repos/o/r/pulls/7/commits": list(commits),
             "repos/o/r/pulls/7/reviews": list(reviews),
-            "graphql": {"data": {"repository": {"pullRequest": {"reviewDecision": decision}}}},
-            f"{checks}/check-suites": {"check_suites": [suite("success")]},
+            "graphql": {"data": {"repository": {"pullRequest": {
+                "reviewDecision": decision, "editor": editor and {"login": editor},
+                "reviewThreads": {"nodes": [{"isResolved": resolved} for resolved in threads]},
+            }}}},
+            "repos/o/r/activity": [{"after": "head", "actor": {"login": pusher}}],
+            "repos/o/r/actions/runs": {"workflow_runs": [workflow("success")]},
             f"{checks}/check-runs": {"in order": [{"check_runs": [item]} for item in runs or [run("test", "success")]]},
-            f"{checks}/status": {"statuses": []},
+            f"{checks}/statuses": [],
             "repos/o/r/compare/head...main": {"commits": list(missing)},
         }
         with tempfile.TemporaryDirectory() as root:
@@ -261,7 +314,7 @@ class MainTests(unittest.TestCase):
             (Path(root) / "gh").chmod(0o755)
             env = {
                 "PATH": f"{root}:{os.environ['PATH']}", "FAKE_GH_ROOT": root, "GITHUB_REPOSITORY": "o/r",
-                "READ_TOKEN": "reader", "WRITE_TOKEN": "app", "DRY_RUN": dry_run,
+                "READ_TOKEN": "reader", "WRITE_TOKEN": "app", "DRY_RUN": dry_run, "REQUIRED_CHECKS": required,
             }
             output = io.StringIO()
             with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(output):
@@ -328,6 +381,30 @@ class MainTests(unittest.TestCase):
         self.assertIn("does not count", output)
         [[method, *_]], _ = self.act(reviews=[{**ours, "commit_id": "older"}])
         self.assertEqual(method, "POST")
+
+    def test_leaves_a_pr_that_someone_touched_to_a_person(self):
+        cases = {
+            "last push by someone": {"pusher": "someone"},
+            "body edited by someone": {"editor": "someone"},
+            "open review thread": {"threads": [True, False]},
+        }
+        for reason, state in cases.items():
+            with self.subTest(reason):
+                writes, output = self.act(**state)
+                self.assertEqual(writes, [])
+                self.assertIn(f"#7 skip: ", output)
+                self.assertIn(reason, output)
+        self.assertEqual(len(self.act(threads=[True], editor=None)[0]), 1)
+
+    def test_waits_for_the_rebase_it_asked_for(self):
+        ticked = body("patch-enabled").replace(approve.REBASE_UNCHECKED, approve.REBASE_CHECKED)
+        writes, output = self.act(body_text=ticked, editor="our-app")
+        self.assertEqual(writes, [])
+        self.assertIn("#7 candidate", output)
+
+    def test_reads_the_required_checks(self):
+        self.assertEqual(self.act(required="test\nlint\n")[0], [])
+        self.assertEqual(len(self.act(required="\n  test\n")[0]), 1)
 
     def test_leaves_a_pr_with_requested_changes_to_a_person(self):
         writes, output = self.act(decision="CHANGES_REQUESTED")

@@ -21,6 +21,17 @@
       "description": "Majors always need a human, even inside a group.",
       "matchUpdateTypes": ["major"],
       "automerge": false
+    },
+    {
+      "description": "A digest update of an action means its tag moved to another commit. That is how a hijacked action looks, and minimumReleaseAge does not hold it back, because Renovate uses the date of the original release.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["digest"],
+      "automerge": false
+    },
+    {
+      "description": "These run the approvals, so a human reviews their updates.",
+      "matchPackageNames": ["stacklok/.github", "actions/create-github-app-token"],
+      "automerge": false
     }
   ]
 }

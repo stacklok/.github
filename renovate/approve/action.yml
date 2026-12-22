@@ -7,8 +7,11 @@ inputs:
     description: Token of an app other than Renovate, with write access to contents and pull requests. Used only to approve and to tick the rebase checkbox.
     required: true
   read-token:
-    description: Token that reads checks, statuses, contents and pull requests.
+    description: Token that reads workflow runs, checks, statuses, contents and pull requests.
     default: ${{ github.token }}
+  required-checks:
+    description: Names of checks that must be there and pass, one per line. A PR where one is missing or skipped is not approved.
+    default: ""
   dry-run:
     description: Only log the next step. Set to "false" to approve and rebase.
     default: "true"
@@ -20,5 +23,6 @@ runs:
       env:
         READ_TOKEN: ${{ inputs.read-token }}
         WRITE_TOKEN: ${{ inputs.token }}
+        REQUIRED_CHECKS: ${{ inputs.required-checks }}
         DRY_RUN: ${{ inputs.dry-run }}
       run: python3 -I "${GITHUB_ACTION_PATH}/approve.py"

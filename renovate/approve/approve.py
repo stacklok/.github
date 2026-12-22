@@ -11,6 +11,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 AUTHOR = "renovate[bot]"
 # Added by the preset. Removing it from a PR keeps that PR with a human.
@@ -94,9 +95,9 @@ def foreign_commit(commits: list[dict]) -> str | None:
     """Why the PR's commits rule it out.
 
     Anyone can write Renovate's name as the author and sign with their own key,
-    and GitHub shows that commit as verified. Only GitHub can sign as itself, and
-    it does so for commits Renovate makes through the API. Without this check,
-    anyone who can push to a Renovate branch would get their code approved.
+    and GitHub shows that commit as verified, so the signer must be GitHub. That
+    is not proof on its own: a squash merge of a Renovate PR that someone pushed
+    to also looks like this. foreign_push checks who put the commits here.
     """
     if not commits:
         return "no commits"
@@ -106,13 +107,35 @@ def foreign_commit(commits: list[dict]) -> str | None:
     return None
 
 
-def checks_state(suites: list[dict], runs: list[dict], statuses: list[dict]) -> tuple[str, str]:
+def foreign_push(pr: dict, repo: str, activity: list[dict]) -> str | None:
+    """Why the last push to the PR's branch rules it out.
+
+    activity: the branch's pushes, newest first. GitHub records who pushed, so
+    neither a forged commit nor one of Renovate's from elsewhere passes.
+    """
+    if (pr["head"]["repo"] or {}).get("full_name") != repo:
+        return "comes from a fork"
+    if not activity or activity[0]["after"] != pr["head"]["sha"]:
+        return "the last push to its branch is not known yet"
+    pusher = (activity[0]["actor"] or {}).get("login")
+    return None if pusher == AUTHOR else f"last push by {pusher}"
+
+
+def checks_state(
+    workflows: list[dict], runs: list[dict], statuses: list[dict], required: tuple[str, ...] = ()
+) -> tuple[str, str]:
     """Folds everything reported on a commit into green, pending or failing.
 
-    Required or not makes no difference.
+    Everything counts, whether the repo requires it or not. workflows: Actions
+    runs. statuses: newest first. required: checks that must be there and pass.
     """
-    if not runs and not statuses:
-        return "pending", "no checks reported yet"
+    # A newer run of a workflow replaces the older ones.
+    latest: dict[tuple, dict] = {}
+    for workflow in sorted(workflows, key=lambda run: run["run_number"]):
+        latest[workflow["workflow_id"], workflow["event"]] = workflow
+    contexts: dict[str, dict] = {}
+    for status in statuses:
+        contexts.setdefault(status["context"], status)
 
     def superseded(run: dict) -> bool:
         """A run cancelled by a newer run of the same check is not a failure."""
@@ -121,29 +144,41 @@ def checks_state(suites: list[dict], runs: list[dict], statuses: list[dict]) -> 
             for other in runs
         )
 
-    # Other apps leave empty suites queued forever, so only Actions suites count.
-    workflows = [suite for suite in suites if suite["app"]["slug"] == "github-actions"]
     failing = [
         f"{run['name']}: {run['conclusion']}"
         for run in runs
         if run["status"] == "completed" and run["conclusion"] not in PASSING and not superseded(run)
     ]
-    failing += [f"{status['context']}: {status['state']}" for status in statuses if status["state"] in ("failure", "error")]
-    # These two conclusions leave no check run behind.
+    # A workflow can end without a single check run, for example when it is
+    # cancelled early or its file is broken.
     failing += [
-        f"workflow: {suite['conclusion']}" for suite in workflows if suite["conclusion"] in ("startup_failure", "action_required")
+        f"{workflow['name']}: {workflow['conclusion']}"
+        for workflow in latest.values()
+        if workflow["status"] == "completed" and workflow["conclusion"] not in PASSING
     ]
+    for context, status in contexts.items():
+        if status["state"] in ("failure", "error"):
+            failing.append(f"{context}: {status['state']}")
+        elif context.startswith("renovate/") and (status["creator"] or {}).get("login") != AUTHOR:
+            failing.append(f"{context}: not set by {AUTHOR}")
     if failing:
-        return "failing", ", ".join(failing)
+        return "failing", ", ".join(dict.fromkeys(failing))
 
     running = {run["name"] for run in runs if run["status"] != "completed"}
-    running |= {status["context"] for status in statuses if status["state"] == "pending"}
+    running |= {context for context, status in contexts.items() if status["state"] == "pending"}
     # A job behind `needs` has no check run until the jobs before it finish, but
-    # its workflow's suite stays open.
-    running |= {"a workflow" for suite in workflows if suite["status"] != "completed"}
+    # its workflow run stays open.
+    running |= {workflow["name"] for workflow in latest.values() if workflow["status"] != "completed"}
     if running:
         return "pending", f"still running: {', '.join(sorted(running))}"
-    return "green", f"{len(runs)} check runs and {len(statuses)} statuses passed"
+
+    # Nothing failed and nothing runs, which is also how it looks before CI starts.
+    if not any(workflow["event"] == "pull_request" and workflow["conclusion"] == "success" for workflow in latest.values()):
+        return "pending", "no CI workflow has passed yet"
+    missing = set(required) - {run["name"] for run in runs if run["conclusion"] == "success"}
+    if missing:
+        return "pending", f"required checks have not passed: {', '.join(sorted(missing))}"
+    return "green", f"{len(runs)} check runs and {len(contexts)} statuses passed"
 
 
 # The queue.
@@ -215,52 +250,77 @@ def gh_list(path: str, token: str, key: str | None = None) -> list[dict]:
     return [item for page in pages for item in (page[key] if key else page)]
 
 
-def review_state(repo: str, pr: dict, token: str) -> tuple[bool, str | None]:
-    """Whether the PR has the review it needs, and why it may not get ours.
+@dataclass(frozen=True)
+class Repo:
+    name: str
+    default_branch: str
+    read_token: str
+    write_token: str
+    required_checks: tuple[str, ...]
 
-    GitHub decides which approvals count: one from a person who cannot write to
-    the repo does not.
-    """
-    owner, name = repo.split("/")
-    query = f'{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{pr["number"]}){{reviewDecision}}}}}}'
-    decision = gh("graphql", token, "-f", f"query={query}")["data"]["repository"]["pullRequest"]["reviewDecision"]
-    if decision == "CHANGES_REQUESTED":
-        return False, "a person requested changes"
+    def get(self, path: str, *args: str):
+        return gh(f"repos/{self.name}/{path}", self.read_token, *args)
+
+    def list(self, path: str, key: str | None = None) -> list[dict]:
+        return gh_list(f"repos/{self.name}/{path}", self.read_token, key)
+
+
+def review_state(repo: Repo, pr: dict) -> tuple[bool, str | None]:
+    """Whether the PR has the review it needs, and why it may not get ours."""
+    owner, name = repo.name.split("/")
+    fields = "reviewDecision editor{login} reviewThreads(first:100){nodes{isResolved}}"
+    query = f'{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{pr["number"]}){{{fields}}}}}}}'
+    state = gh("graphql", repo.read_token, "-f", f"query={query}")["data"]["repository"]["pullRequest"]
     approvals = [
         review
-        for review in gh_list(f"repos/{repo}/pulls/{pr['number']}/reviews", token)
+        for review in repo.list(f"pulls/{pr['number']}/reviews")
         if review["state"] == "APPROVED" and review["commit_id"] == pr["head"]["sha"]
     ]
-    if decision == "APPROVED":
+    # GitHub decides which approvals count: one from a person who cannot write to
+    # the repo does not.
+    if state["reviewDecision"] == "APPROVED":
         latest = max((datetime.fromisoformat(review["submitted_at"]) for review in approvals), default=None)
         if latest and datetime.now(timezone.utc) - latest > MAX_WAIT:
             print(f"::warning::#{pr['number']} is approved but has not merged, and holds the queue. Merge it, close it or remove its {LABEL} label.")
         return True, None
+    if state["reviewDecision"] == "CHANGES_REQUESTED":
+        return False, "a person requested changes"
     if any((review["body"] or "").startswith(APPROVAL) for review in approvals):
         return False, "GitHub does not count this action's approval, so it needs a person"
+    if any(not thread["isResolved"] for thread in state["reviewThreads"]["nodes"]):
+        return False, "has an open review thread"
+    # The update types come from the body, so it must be as Renovate wrote it. A
+    # ticked rebase checkbox is an edit too, and Renovate then rewrites the body.
+    editor = (state["editor"] or {}).get("login")
+    if editor not in (None, AUTHOR.removesuffix("[bot]")) and REBASE_CHECKED not in pr["body"]:
+        return False, f"body edited by {editor}"
     return False, None
 
 
-def load_candidate(repo: str, pr: dict, default_branch: str, token: str) -> Candidate | str:
+def load_candidate(repo: Repo, pr: dict) -> Candidate | str:
     """The PR's place in the queue, or why it is not in the queue."""
-    reason = rejection(pr, default_branch)
+    reason = rejection(pr, repo.default_branch)
     if reason:
         return reason
-    sha = pr["head"]["sha"]
-    commits = gh_list(f"repos/{repo}/pulls/{pr['number']}/commits", token)
+    sha, branch = pr["head"]["sha"], quote(pr["head"]["ref"])
+    reason = foreign_push(pr, repo.name, repo.get(f"activity?ref=refs/heads/{branch}&per_page=1"))
+    if reason:
+        return reason
+    commits = repo.list(f"pulls/{pr['number']}/commits")
     reason = foreign_commit(commits)
     if reason:
         return reason
-    approved, reason = review_state(repo, pr, token)
+    approved, reason = review_state(repo, pr)
     if reason:
         return reason
     checks, detail = checks_state(
-        gh_list(f"repos/{repo}/commits/{sha}/check-suites", token, "check_suites"),
-        gh_list(f"repos/{repo}/commits/{sha}/check-runs?filter=latest", token, "check_runs"),
-        gh_list(f"repos/{repo}/commits/{sha}/status", token, "statuses"),
+        repo.list(f"actions/runs?head_sha={sha}", "workflow_runs"),
+        repo.list(f"commits/{sha}/check-runs?filter=latest", "check_runs"),
+        repo.list(f"commits/{sha}/statuses"),
+        repo.required_checks,
     )
     # Commits on the default branch that the PR's branch lacks.
-    missing = gh_list(f"repos/{repo}/compare/{sha}...{default_branch}", token, "commits")
+    missing = repo.list(f"compare/{sha}...{repo.default_branch}", "commits")
     return Candidate(
         number=pr["number"],
         sha=sha,
@@ -274,36 +334,42 @@ def load_candidate(repo: str, pr: dict, default_branch: str, token: str) -> Cand
     )
 
 
-def take(action: str, number: int, repo: str, default_branch: str, read_token: str, write_token: str) -> None:
-    path = f"repos/{repo}/pulls/{number}"
+def take(action: str, number: int, repo: Repo) -> None:
     # Read everything again: a push, an edit or a check that finished since the
     # listing can void the decision, and an approval can merge at once.
-    pr = gh(path, read_token)
-    fresh = load_candidate(repo, pr, default_branch, read_token)
+    pr = repo.get(f"pulls/{number}")
+    fresh = load_candidate(repo, pr)
+    path = f"repos/{repo.name}/pulls/{number}"
     if isinstance(fresh, str) or next_step([fresh], datetime.now(timezone.utc))[0] != action:
         print(f"#{number} changed while it was evaluated; the next run decides again.")
     elif action == "approve":
         body = f"{APPROVAL}: {fresh.detail}."
-        gh(f"{path}/reviews", write_token, payload={"event": "APPROVE", "commit_id": fresh.sha, "body": body})
+        gh(f"{path}/reviews", repo.write_token, payload={"event": "APPROVE", "commit_id": fresh.sha, "body": body})
     elif REBASE_UNCHECKED not in pr["body"]:
         raise SystemExit(f"#{number} has no rebase checkbox")
     else:
         # "Update branch" would add a commit Renovate did not make, and Renovate
         # then stops updating the branch.
         body = pr["body"].replace(REBASE_UNCHECKED, REBASE_CHECKED, 1)
-        gh(path, write_token, "--method", "PATCH", payload={"body": body})
+        gh(path, repo.write_token, "--method", "PATCH", payload={"body": body})
 
 
 def main() -> None:
-    repo, read_token = os.environ["GITHUB_REPOSITORY"], os.environ["READ_TOKEN"]
+    name, read_token = os.environ["GITHUB_REPOSITORY"], os.environ["READ_TOKEN"]
     dry_run = os.environ["DRY_RUN"] != "false"
-    default_branch = gh(f"repos/{repo}", read_token)["default_branch"]
+    repo = Repo(
+        name=name,
+        default_branch=gh(f"repos/{name}", read_token)["default_branch"],
+        read_token=read_token,
+        write_token=os.environ["WRITE_TOKEN"],
+        required_checks=tuple(filter(None, map(str.strip, os.environ["REQUIRED_CHECKS"].splitlines()))),
+    )
 
     candidates = []
-    for pr in gh_list(f"repos/{repo}/pulls?state=open", read_token):
+    for pr in repo.list("pulls?state=open"):
         if pr["user"]["login"] != AUTHOR:
             continue
-        candidate = load_candidate(repo, pr, default_branch, read_token)
+        candidate = load_candidate(repo, pr)
         if isinstance(candidate, str):
             print(f"#{pr['number']} skip: {candidate}")
             continue
@@ -315,7 +381,7 @@ def main() -> None:
     step = f"{action} #{target.number}" if target else action
     print(f"{'Dry run, next step' if dry_run else 'Next step'}: {step} ({detail})", flush=True)
     if target and not dry_run and action in ("approve", "rebase"):
-        take(action, target.number, repo, default_branch, read_token, os.environ["WRITE_TOKEN"])
+        take(action, target.number, repo)
 
 
 if __name__ == "__main__":
