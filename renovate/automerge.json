@@ -12,7 +12,7 @@
       "prBodyColumns": ["Package", "Type", "Update", "Change", "Age", "Confidence", "Pending"]
     },
     {
-      "description": "Routine updates. Keep this list in sync with allowed-update-types in renovate/approve/action.yml.",
+      "description": "Routine updates. Keep this list in sync with ALLOWED_UPDATE_TYPES in renovate/approve/approve.py.",
       "matchUpdateTypes": ["patch", "minor", "digest", "pin", "pinDigest", "lockFileMaintenance"],
       "automerge": true,
       "addLabels": ["automerge"]

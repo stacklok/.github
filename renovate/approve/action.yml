@@ -12,21 +12,13 @@ inputs:
   dry-run:
     description: Only log the next step. Set to "false" to approve and rebase.
     default: "true"
-  author:
-    description: Login of the Renovate app.
-    default: renovate[bot]
-  label:
-    description: Label the preset adds. Remove it from a PR to keep that PR with a human.
-    default: automerge
-  allowed-update-types:
-    description: Renovate update types that may be approved. Keep in sync with renovate/automerge.json.
-    default: patch,minor,digest,pin,pinDigest,lockFileMaintenance
-  max-wait-hours:
-    description: How long an approved, rebasing or running PR holds the queue before the next one goes ahead.
-    default: "6"
-  repository:
-    description: owner/name of the repo to act on. Defaults to the current one.
-    default: ""
 runs:
-  using: node24
-  main: index.js
+  using: composite
+  steps:
+    - name: Take the next step
+      shell: bash
+      env:
+        READ_TOKEN: ${{ inputs.read-token }}
+        WRITE_TOKEN: ${{ inputs.token }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: python3 -I "${GITHUB_ACTION_PATH}/approve.py"
