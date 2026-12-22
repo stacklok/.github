@@ -23,14 +23,8 @@
       "automerge": false
     },
     {
-      "description": "A digest update of an action means its tag moved to another commit. That is how a hijacked action looks, and minimumReleaseAge does not hold it back, because Renovate uses the date of the original release.",
+      "description": "Actions run with CI credentials, in release jobs with the signing ones, and in the approvals themselves. A hijacked action is usually an existing tag moved to another commit, and minimumReleaseAge does not hold it back: Renovate reads the date from the tag or its commit, and whoever moves the tag can set it.",
       "matchManagers": ["github-actions"],
-      "matchUpdateTypes": ["digest"],
-      "automerge": false
-    },
-    {
-      "description": "These run the approvals, so a human reviews their updates.",
-      "matchPackageNames": ["stacklok/.github", "actions/create-github-app-token"],
       "automerge": false
     }
   ]
