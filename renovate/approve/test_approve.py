@@ -32,9 +32,9 @@ def pull(**overrides):
     }
 
 
-def commit(login=approve.AUTHOR, verified=True):
+def commit(login=approve.AUTHOR, verified=True, committer="web-flow"):
     return {
-        "sha": "abcdef1234", "author": login and {"login": login},
+        "sha": "abcdef1234", "author": login and {"login": login}, "committer": {"login": committer},
         "commit": {"verification": {"verified": verified}, "committer": {"date": "2026-01-02T11:00:00Z"}},
     }
 
@@ -45,6 +45,12 @@ class PresetTests(unittest.TestCase):
         [types] = [rule["matchUpdateTypes"] for rule in rules if rule.get("automerge")]
         self.assertEqual(tuple(types), approve.ALLOWED_UPDATE_TYPES)
         self.assertNotIn("major", types)
+
+
+    def test_rebase_setting_is_in_the_rule_so_it_beats_renovates_default_for_pins(self):
+        rules = json.loads((HERE.parent / "automerge.json").read_text())["packageRules"]
+        [rule] = [rule for rule in rules if rule.get("automerge")]
+        self.assertEqual(rule.get("rebaseWhen"), "conflicted")
 
 
 class BodyTests(unittest.TestCase):
@@ -109,8 +115,10 @@ class ForeignCommitTests(unittest.TestCase):
         self.assertIn("not a signed commit", approve.foreign_commit([commit(None)]))
         self.assertEqual(approve.foreign_commit([]), "no commits")
 
-    def test_rejects_a_forged_author(self):
+    def test_rejects_a_forged_author_even_when_someone_else_signed_the_commit(self):
         self.assertIn("not a signed commit", approve.foreign_commit([commit(verified=False)]))
+        self.assertIn("not a signed commit", approve.foreign_commit([commit(committer="someone")]))
+        self.assertIn("not a signed commit", approve.foreign_commit([{**commit(), "committer": None}]))
 
 
 def run(name, conclusion, started_at="2026-01-01T10:00:00Z"):
@@ -155,7 +163,7 @@ class ChecksStateTests(unittest.TestCase):
 
 def candidate(number, **overrides):
     ready = approve.Candidate(
-        number=number, sha="head", checks="green", detail="passed", has_last_merge=True, approved_at=None,
+        number=number, sha="head", checks="green", detail="passed", has_last_merge=True, approved=False,
         rebase_requested=False, updated_at=RECENT, committed_at=RECENT,
     )
     return replace(ready, **overrides)
@@ -170,7 +178,7 @@ class NextStepTests(unittest.TestCase):
         self.check(("approve", 2), candidate(3), candidate(2))
 
     def test_waits_while_an_approved_pr_has_not_merged(self):
-        self.check(("wait", 2), candidate(2, approved_at=RECENT), candidate(3))
+        self.check(("wait", 2), candidate(2, approved=True), candidate(3))
 
     def test_rebases_only_the_oldest_pr_that_lacks_the_last_merge(self):
         self.check(("rebase", 2), candidate(3, has_last_merge=False), candidate(2, has_last_merge=False))
@@ -185,9 +193,11 @@ class NextStepTests(unittest.TestCase):
         self.check(("none", None), candidate(2, checks="failing", has_last_merge=False))
         self.check(("none", None))
 
-    def test_a_stuck_pr_does_not_hold_the_queue_forever(self):
+    def test_an_approved_pr_holds_the_queue_until_it_closes(self):
+        self.check(("wait", 2), candidate(2, approved=True, updated_at=OLD, committed_at=OLD), candidate(3))
+
+    def test_a_stuck_pr_that_is_not_approved_does_not_hold_the_queue_forever(self):
         behind = candidate(3, has_last_merge=False)
-        self.check(("approve", 3), candidate(2, approved_at=OLD), candidate(3))
         self.check(("rebase", 3), candidate(2, has_last_merge=False, rebase_requested=True, updated_at=OLD), behind)
         self.check(("rebase", 3), candidate(2, checks="pending", committed_at=OLD), behind)
 
@@ -220,21 +230,28 @@ if "--input" in args:
     print("{}")
 else:
     reply = json.load(open(f"{root}/reads"))[path.split("?")[0]]
+    if isinstance(reply, dict) and "in order" in reply:
+        with open(f"{root}/count", "a+") as log:
+            log.write(path + "\\n")
+            log.seek(0)
+            seen = log.read().splitlines().count(path)
+        reply = reply["in order"][min(seen, len(reply["in order"])) - 1]
     print(json.dumps([reply] if "--slurp" in args else reply))
 """
 
 
 class MainTests(unittest.TestCase):
-    def act(self, missing=(), commits=(commit(),), reread=None, dry_run="false"):
+    def act(self, missing=(), commits=(commit(),), reread=None, dry_run="false", decision="REVIEW_REQUIRED", reviews=(), runs=None):
         checks = "repos/o/r/commits/head"
         reads = {
             "repos/o/r": {"default_branch": "main"},
             "repos/o/r/pulls": [pull(), pull(number=8, user={"login": "someone"})],
             "repos/o/r/pulls/7": pull(**(reread or {})),
             "repos/o/r/pulls/7/commits": list(commits),
-            "repos/o/r/pulls/7/reviews": [],
+            "repos/o/r/pulls/7/reviews": list(reviews),
+            "graphql": {"data": {"repository": {"pullRequest": {"reviewDecision": decision}}}},
             f"{checks}/check-suites": {"check_suites": [suite("success")]},
-            f"{checks}/check-runs": {"check_runs": [run("test", "success")]},
+            f"{checks}/check-runs": {"in order": [{"check_runs": [item]} for item in runs or [run("test", "success")]]},
             f"{checks}/status": {"statuses": []},
             "repos/o/r/compare/head...main": {"commits": list(missing)},
         }
@@ -275,12 +292,47 @@ class MainTests(unittest.TestCase):
                 self.assertIn("Dry run, next step: approve #7", output)
 
     def test_writes_nothing_when_the_pr_changed_or_someone_else_pushed(self):
-        writes, output = self.act(reread={"head": {"sha": "newer"}})
-        self.assertEqual(writes, [])
-        self.assertIn("changed while it was evaluated", output)
+        for reread in ({"state": "closed"}, {"labels": []}):
+            with self.subTest(reread):
+                writes, output = self.act(reread=reread)
+                self.assertEqual(writes, [])
+                self.assertIn("changed while it was evaluated", output)
         writes, output = self.act(commits=[commit(), commit("someone")])
         self.assertEqual(writes, [])
         self.assertIn("not a signed commit", output)
+
+    def test_checks_are_read_again_right_before_the_approval(self):
+        for conclusion in ("failure", None):
+            with self.subTest(conclusion):
+                writes, output = self.act(runs=[run("test", "success"), run("test", conclusion)])
+                self.assertEqual(writes, [])
+                self.assertIn("Next step: approve #7", output)
+                self.assertIn("changed while it was evaluated", output)
+
+    def test_an_approval_that_does_not_satisfy_the_rules_is_ignored(self):
+        reader = {"state": "APPROVED", "commit_id": "head", "body": "LGTM", "submitted_at": "2026-01-02T11:00:00Z"}
+        [[method, path, *_]], _ = self.act(reviews=[reader])
+        self.assertEqual((method, path), ("POST", "repos/o/r/pulls/7/reviews"))
+
+    def test_waits_for_the_merge_and_warns_when_it_does_not_come(self):
+        review = {"state": "APPROVED", "commit_id": "head", "body": "", "submitted_at": "2026-01-02T11:00:00Z"}
+        writes, output = self.act(decision="APPROVED", reviews=[review])
+        self.assertEqual(writes, [])
+        self.assertIn("Next step: wait #7", output)
+        self.assertIn("::warning::#7", output)
+
+    def test_does_not_repeat_an_approval_that_github_does_not_count(self):
+        ours = {"state": "APPROVED", "commit_id": "head", "body": f"{approve.APPROVAL}: passed.", "submitted_at": "2026-01-02T11:00:00Z"}
+        writes, output = self.act(reviews=[ours])
+        self.assertEqual(writes, [])
+        self.assertIn("does not count", output)
+        [[method, *_]], _ = self.act(reviews=[{**ours, "commit_id": "older"}])
+        self.assertEqual(method, "POST")
+
+    def test_leaves_a_pr_with_requested_changes_to_a_person(self):
+        writes, output = self.act(decision="CHANGES_REQUESTED")
+        self.assertEqual(writes, [])
+        self.assertIn("a person requested changes", output)
 
 
 if __name__ == "__main__":

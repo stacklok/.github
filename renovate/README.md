@@ -12,7 +12,9 @@ Each run takes at most one step, so Renovate PRs merge one at a time:
 1. It approves the oldest PR that is green and has the last Renovate merge on the default branch.
 2. If there is none, it ticks the rebase checkbox of the oldest green PR that lacks that merge. Renovate rebases it and CI runs again. The other PRs wait, so each PR costs at most one extra CI run in a batch.
 
-It approves a PR only if Renovate opened it, every commit is Renovate's own signed commit, the preset's label is on it, every update type is allowed, and every check passed, required or not. A PR that another app or a person pushed to stays with a human.
+It approves a PR only if Renovate opened it, every commit was made by Renovate and signed by GitHub, the preset's label is on it, every update type is allowed, and every check passed, required or not. A PR that another app or a person pushed to stays with a human.
+
+An approved PR holds the queue until it merges or closes. If that takes more than 6 hours, for example because of an open review thread, the run shows a warning. To let the others go on, merge it, close it or remove its `automerge` label.
 
 ## Opt a repo in
 

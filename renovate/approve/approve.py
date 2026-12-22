@@ -17,7 +17,12 @@ AUTHOR = "renovate[bot]"
 LABEL = "automerge"
 # Keep in sync with renovate/automerge.json.
 ALLOWED_UPDATE_TYPES = ("patch", "minor", "digest", "pin", "pinDigest", "lockFileMaintenance")
-# How long a PR on its way holds the queue before the next one goes ahead.
+# GitHub signs the commits an app makes through the API as this committer.
+GITHUB_SIGNER = "web-flow"
+# Opens every approval, so that a later run recognizes it.
+APPROVAL = "Routine Renovate update, approved automatically"
+# How long a PR being rebased or tested holds the queue before the next one goes
+# ahead, and how long an approved PR may take to merge before a warning.
 MAX_WAIT = timedelta(hours=6)
 
 PASSING = {"success", "neutral", "skipped"}
@@ -58,6 +63,8 @@ def rejection(pr: dict, default_branch: str) -> str | None:
     The label alone is not enough: anyone with triage access can add it, and
     Renovate adds it to a whole group when one update in the group is allowed.
     """
+    if pr["state"] != "open":
+        return "closed"
     if pr["user"]["login"] != AUTHOR:
         return f"author is {pr['user']['login']}"
     if pr["draft"]:
@@ -79,17 +86,22 @@ def by_renovate(commit: dict) -> bool:
     return (commit["author"] or {}).get("login") == AUTHOR
 
 
+def signed_by_github(commit: dict) -> bool:
+    return commit["commit"]["verification"]["verified"] and (commit["committer"] or {}).get("login") == GITHUB_SIGNER
+
+
 def foreign_commit(commits: list[dict]) -> str | None:
     """Why the PR's commits rule it out.
 
-    The author name can be forged, the signature GitHub puts on an app's commits
-    cannot. Without this check, anyone who can push to a Renovate branch would
-    get their code approved.
+    Anyone can write Renovate's name as the author and sign with their own key,
+    and GitHub shows that commit as verified. Only GitHub can sign as itself, and
+    it does so for commits Renovate makes through the API. Without this check,
+    anyone who can push to a Renovate branch would get their code approved.
     """
     if not commits:
         return "no commits"
     for commit in commits:
-        if not (by_renovate(commit) and commit["commit"]["verification"]["verified"]):
+        if not (by_renovate(commit) and signed_by_github(commit)):
             return f"commit {commit['sha'][:7]} is not a signed commit by {AUTHOR}"
     return None
 
@@ -144,7 +156,7 @@ class Candidate:
     checks: str
     detail: str
     has_last_merge: bool
-    approved_at: datetime | None
+    approved: bool
     rebase_requested: bool
     updated_at: datetime
     committed_at: datetime
@@ -156,6 +168,8 @@ def next_step(candidates: list[Candidate], now: datetime) -> tuple[str, Candidat
     approve: the oldest green PR that has the last Renovate merge
     wait:    a PR is on its way (approved, being rebased, or being tested)
     rebase:  the oldest green PR that lacks the last Renovate merge
+
+    An approved PR can merge at any moment, so it holds the queue until it closes.
     """
 
     def recent(moment: datetime) -> bool:
@@ -163,9 +177,8 @@ def next_step(candidates: list[Candidate], now: datetime) -> tuple[str, Candidat
 
     queue = sorted(candidates, key=lambda pr: pr.number)
     for pr in queue:
-        if pr.approved_at and recent(pr.approved_at):
+        if pr.approved:
             return "wait", pr, "approved, waiting for the merge"
-    queue = [pr for pr in queue if not pr.approved_at]
     for pr in queue:
         if pr.has_last_merge and pr.checks == "green" and not pr.rebase_requested:
             return "approve", pr, pr.detail
@@ -202,14 +215,43 @@ def gh_list(path: str, token: str, key: str | None = None) -> list[dict]:
     return [item for page in pages for item in (page[key] if key else page)]
 
 
+def review_state(repo: str, pr: dict, token: str) -> tuple[bool, str | None]:
+    """Whether the PR has the review it needs, and why it may not get ours.
+
+    GitHub decides which approvals count: one from a person who cannot write to
+    the repo does not.
+    """
+    owner, name = repo.split("/")
+    query = f'{{repository(owner:"{owner}",name:"{name}"){{pullRequest(number:{pr["number"]}){{reviewDecision}}}}}}'
+    decision = gh("graphql", token, "-f", f"query={query}")["data"]["repository"]["pullRequest"]["reviewDecision"]
+    if decision == "CHANGES_REQUESTED":
+        return False, "a person requested changes"
+    approvals = [
+        review
+        for review in gh_list(f"repos/{repo}/pulls/{pr['number']}/reviews", token)
+        if review["state"] == "APPROVED" and review["commit_id"] == pr["head"]["sha"]
+    ]
+    if decision == "APPROVED":
+        latest = max((datetime.fromisoformat(review["submitted_at"]) for review in approvals), default=None)
+        if latest and datetime.now(timezone.utc) - latest > MAX_WAIT:
+            print(f"::warning::#{pr['number']} is approved but has not merged, and holds the queue. Merge it, close it or remove its {LABEL} label.")
+        return True, None
+    if any((review["body"] or "").startswith(APPROVAL) for review in approvals):
+        return False, "GitHub does not count this action's approval, so it needs a person"
+    return False, None
+
+
 def load_candidate(repo: str, pr: dict, default_branch: str, token: str) -> Candidate | str:
     """The PR's place in the queue, or why it is not in the queue."""
     reason = rejection(pr, default_branch)
     if reason:
         return reason
-    pull, sha = f"repos/{repo}/pulls/{pr['number']}", pr["head"]["sha"]
-    commits = gh_list(f"{pull}/commits", token)
+    sha = pr["head"]["sha"]
+    commits = gh_list(f"repos/{repo}/pulls/{pr['number']}/commits", token)
     reason = foreign_commit(commits)
+    if reason:
+        return reason
+    approved, reason = review_state(repo, pr, token)
     if reason:
         return reason
     checks, detail = checks_state(
@@ -219,35 +261,32 @@ def load_candidate(repo: str, pr: dict, default_branch: str, token: str) -> Cand
     )
     # Commits on the default branch that the PR's branch lacks.
     missing = gh_list(f"repos/{repo}/compare/{sha}...{default_branch}", token, "commits")
-    approvals = [
-        datetime.fromisoformat(review["submitted_at"])
-        for review in gh_list(f"{pull}/reviews", token)
-        if review["state"] == "APPROVED" and review["commit_id"] == sha
-    ]
     return Candidate(
         number=pr["number"],
         sha=sha,
         checks=checks,
         detail=detail,
         has_last_merge=not any(by_renovate(commit) for commit in missing),
-        approved_at=max(approvals, default=None),
+        approved=approved,
         rebase_requested=REBASE_CHECKED in pr["body"],
         updated_at=datetime.fromisoformat(pr["updated_at"]),
         committed_at=datetime.fromisoformat(commits[-1]["commit"]["committer"]["date"]),
     )
 
 
-def take(action: str, target: Candidate, detail: str, repo: str, default_branch: str, read_token: str, write_token: str) -> None:
-    path = f"repos/{repo}/pulls/{target.number}"
-    # Read the PR again: a push or an edit since the listing voids the decision.
+def take(action: str, number: int, repo: str, default_branch: str, read_token: str, write_token: str) -> None:
+    path = f"repos/{repo}/pulls/{number}"
+    # Read everything again: a push, an edit or a check that finished since the
+    # listing can void the decision, and an approval can merge at once.
     pr = gh(path, read_token)
-    if pr["state"] != "open" or pr["head"]["sha"] != target.sha or rejection(pr, default_branch):
-        print(f"#{target.number} changed while it was evaluated; the next run decides again.")
+    fresh = load_candidate(repo, pr, default_branch, read_token)
+    if isinstance(fresh, str) or next_step([fresh], datetime.now(timezone.utc))[0] != action:
+        print(f"#{number} changed while it was evaluated; the next run decides again.")
     elif action == "approve":
-        body = f"Routine Renovate update, approved automatically: {detail}."
-        gh(f"{path}/reviews", write_token, payload={"event": "APPROVE", "commit_id": target.sha, "body": body})
+        body = f"{APPROVAL}: {fresh.detail}."
+        gh(f"{path}/reviews", write_token, payload={"event": "APPROVE", "commit_id": fresh.sha, "body": body})
     elif REBASE_UNCHECKED not in pr["body"]:
-        raise SystemExit(f"#{target.number} has no rebase checkbox")
+        raise SystemExit(f"#{number} has no rebase checkbox")
     else:
         # "Update branch" would add a commit Renovate did not make, and Renovate
         # then stops updating the branch.
@@ -275,8 +314,8 @@ def main() -> None:
     action, target, detail = next_step(candidates, datetime.now(timezone.utc))
     step = f"{action} #{target.number}" if target else action
     print(f"{'Dry run, next step' if dry_run else 'Next step'}: {step} ({detail})", flush=True)
-    if not dry_run and action in ("approve", "rebase"):
-        take(action, target, detail, repo, default_branch, read_token, os.environ["WRITE_TOKEN"])
+    if target and not dry_run and action in ("approve", "rebase"):
+        take(action, target.number, repo, default_branch, read_token, os.environ["WRITE_TOKEN"])
 
 
 if __name__ == "__main__":
