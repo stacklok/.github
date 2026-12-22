@@ -25,7 +25,15 @@ An approved PR holds the queue until it merges or closes. If that takes more tha
 
 ## Opt a repo in
 
-The repo needs a required review on the default branch and "Allow auto-merge". The review is what holds a PR back until the action approves it, so never approve a PR that has the `automerge` label while its checks are red or still running: without required checks it merges at once.
+The repo needs "Allow auto-merge" and these rules on the default branch:
+
+- A required review.
+- "Dismiss stale pull request approvals when new commits are pushed".
+- "Require approval of the most recent reviewable push".
+
+Without the last two, an approval can carry over to a commit nobody checked.
+
+The review is what holds a PR back until the action approves it, so never approve a PR that has the `automerge` label while its checks are red or still running: without required checks it merges at once.
 
 1. Add the workflow below.
 2. Add `github>stacklok/.github//renovate/automerge` as the last entry of `extends` in `renovate.json`.
