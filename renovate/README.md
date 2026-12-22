@@ -1,0 +1,62 @@
+# Automerge for routine Renovate PRs
+
+Merges green patch, minor, digest, pin and lock file PRs with no human action. Majors and red PRs stay with a human.
+
+- `automerge.json` is a Renovate preset. It turns on automerge for those update types and adds the `automerge` label.
+- `approve/` is an action that gives the review Renovate cannot give itself. GitHub auto-merge then merges the PR.
+
+## How the action decides
+
+Each run takes at most one step, so Renovate PRs merge one at a time:
+
+1. It approves the oldest PR that is green and has the last Renovate merge on the default branch.
+2. If there is none, it ticks the rebase checkbox of the oldest green PR that lacks that merge. Renovate rebases it and CI runs again. The other PRs wait, so each PR costs at most one extra CI run in a batch.
+
+It approves a PR only if Renovate opened it, every commit is Renovate's own signed commit, the preset's label is on it, every update type is allowed, and every check passed, required or not. A PR that another app or a person pushed to stays with a human.
+
+## Opt a repo in
+
+The repo needs a required review on the default branch and "Allow auto-merge". The review is what holds a PR back until the action approves it, so never approve a red PR that has the `automerge` label: without required checks it merges at once.
+
+1. Add the workflow below and leave `dry-run` on. Check in the logs that it reads the PRs and their checks.
+2. Add `github>stacklok/.github//renovate/automerge` as the last entry of `extends` in `renovate.json`.
+3. Set `dry-run` to `"false"`.
+
+```yaml
+name: Renovate automerge
+on:
+  workflow_run:
+    workflows: [CI] # the workflows that run on Renovate PRs
+    types: [completed]
+    branches: ['renovate/**']
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 * * * *' # picks up anything the events missed
+concurrency:
+  group: renovate-automerge
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  pull-requests: read
+  statuses: read
+jobs:
+  approve:
+    if: github.event_name != 'push' || github.event.head_commit.author.name == 'renovate[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@<sha>
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: stacklok/.github/renovate/approve@<sha>
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          dry-run: "true"
+```
+
+To keep a dependency with a human, add a `packageRules` entry with `"automerge": false`. To keep one PR with a human, remove its `automerge` label.

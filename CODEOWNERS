@@ -4,3 +4,6 @@
 
 # OctoSTS org trust policies mint GitHub tokens for org repos
 /.github/chainguard/ @stacklok/maintain
+
+# The approve action approves Renovate PRs in every repo that opts in
+/renovate/ @stacklok/maintain

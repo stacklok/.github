@@ -1,0 +1,26 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Automerge for routine Renovate updates once every check is green. See renovate/README.md in stacklok/.github."
+  ],
+  "minimumReleaseAge": "3 days",
+  "rebaseWhen": "conflicted",
+  "packageRules": [
+    {
+      "description": "The approve action reads the Update column. config:recommended drops it through the merge-confidence badges, so put it back.",
+      "matchPackageNames": ["*"],
+      "prBodyColumns": ["Package", "Type", "Update", "Change", "Age", "Confidence", "Pending"]
+    },
+    {
+      "description": "Routine updates. Keep this list in sync with allowed-update-types in renovate/approve/action.yml.",
+      "matchUpdateTypes": ["patch", "minor", "digest", "pin", "pinDigest", "lockFileMaintenance"],
+      "automerge": true,
+      "addLabels": ["automerge"]
+    },
+    {
+      "description": "Majors always need a human, even inside a group.",
+      "matchUpdateTypes": ["major"],
+      "automerge": false
+    }
+  ]
+}
