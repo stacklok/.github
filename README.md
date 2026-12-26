@@ -5,3 +5,4 @@ Reference: [GitHub documentation](https://docs.github.com/en/communities/setting
 
 # Contents:
 - Stacklok's code of conduct
+- Default contributing guidelines and Developer Certificate of Origin (DCO) policy (`CONTRIBUTING.md`)
